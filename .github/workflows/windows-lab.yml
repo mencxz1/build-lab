@@ -1,0 +1,121 @@
+name: windows-lab
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  windows-lab:
+    name: Blender and Roblox lab
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blender
+        shell: pwsh
+        run: |
+          choco install blender -y --no-progress
+          $exe = Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter blender.exe -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $exe) {
+            Write-Host "choco did not provide blender, trying winget"
+            winget install --id BlenderFoundation.Blender -e --accept-package-agreements --accept-source-agreements --disable-interactivity
+            $exe = Get-ChildItem "C:\Program Files\Blender Foundation" -Recurse -Filter blender.exe -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if (-not $exe) { throw "blender.exe not found after choco and winget attempts" }
+          "BLENDER_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $exe.FullName --version | Tee-Object -FilePath blender-version.txt
+          Get-Content blender-version.txt
+
+      - name: Build a mesh and export GLB
+        shell: pwsh
+        run: |
+          $py = @'
+          import os
+          import bpy
+
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+
+          mesh = bpy.data.meshes.new("LabMesh")
+          verts = [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0), (0, 0, 1.5)]
+          faces = [(0, 1, 2, 3), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)]
+          mesh.from_pydata(verts, [], faces)
+          mesh.update()
+
+          obj = bpy.data.objects.new("LabObject", mesh)
+          bpy.context.collection.objects.link(obj)
+
+          mat = bpy.data.materials.new(name="LabMaterial")
+          mat.use_nodes = True
+          bsdf = mat.node_tree.nodes.get("Principled BSDF")
+          if bsdf is not None:
+              bsdf.inputs["Base Color"].default_value = (0.2, 0.6, 0.9, 1.0)
+              bsdf.inputs["Roughness"].default_value = 0.35
+          obj.data.materials.append(mat)
+
+          out_dir = os.path.join(os.getcwd(), "out")
+          os.makedirs(out_dir, exist_ok=True)
+          target = os.path.join(out_dir, "lab.glb")
+          bpy.ops.export_scene.gltf(filepath=target, export_format="GLB")
+          print("EXPORTED", target)
+          '@
+          Set-Content -Path build_glb.py -Value $py -Encoding utf8
+          & $env:BLENDER_EXE --background --factory-startup --python build_glb.py
+          if ($LASTEXITCODE -ne 0) { throw "blender exited with code $LASTEXITCODE" }
+          if (-not (Test-Path out\lab.glb)) { throw "out\lab.glb was not created" }
+          Get-Item out\lab.glb | Format-List Name, Length
+
+      - name: Try Roblox Studio
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $lines = @()
+          $ok = $false
+          winget install --id Roblox.RobloxStudio -e --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -eq 0) {
+            $ok = $true
+            $lines += "install method: winget"
+          } else {
+            $lines += "winget exit code: $LASTEXITCODE"
+            choco install robloxstudio -y --no-progress
+            if ($LASTEXITCODE -eq 0) {
+              $ok = $true
+              $lines += "install method: choco"
+            } else {
+              $lines += "choco exit code: $LASTEXITCODE"
+            }
+          }
+          $ver = $null
+          $roots = @("$env:LOCALAPPDATA\Roblox\Versions", "$env:PROGRAMFILES\Roblox", "${env:ProgramFiles(x86)}\Roblox")
+          foreach ($r in $roots) {
+            if (Test-Path $r) {
+              $v = Get-ChildItem $r -Directory -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path (Join-Path $_.FullName "RobloxStudioBeta.exe") } | Select-Object -First 1
+              if ($v) { $ver = $v.Name }
+            }
+          }
+          if (-not $ver) {
+            $exe = Get-ChildItem "C:\Program Files" -Recurse -Filter "RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($exe) { $ver = $exe.VersionInfo.FileVersion }
+          }
+          "Roblox Studio installed: $ok" | Set-Content -Path roblox-report.txt
+          "Roblox Studio version: $ver" | Add-Content -Path roblox-report.txt
+          $lines | Add-Content -Path roblox-report.txt
+          Get-Content roblox-report.txt
+
+      - name: Upload GLB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-glb
+          path: out/lab.glb
+
+      - name: Upload Blender version and report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-version
+          path: |
+            blender-version.txt
+            roblox-report.txt
